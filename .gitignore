@@ -13,6 +13,7 @@
 *.o
 *.a
 *.tar.gz
+!u60-fw.tar.gz
 *.zip
 modules.builtin.modinfo
 *.pyc

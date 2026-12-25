@@ -1,675 +1,110 @@
 # ==============================================================================
-# U60 Pro (MU5250) 可执行 GitHub Actions 工作流 —— 严格遵循 README.md / README.zh-CN.md
+# U60 Pro (MU5250) · README 纯源码编译 GitHub Actions 工作流（简化版）
 #
 # 目标（Goal）:
-#   在 GitHub Actions 中按 README 顺序完成：
-#     1) 准备 Ubuntu 22.04/24.04 (x86_64/aarch64, >=60GB 空闲) 编译主机并安装 README 依赖；
-#     2) 从自己的 U60 Pro Stock OS 提取 WCN7850 专有固件/校准（SSH 或 WebSSH 归档导入）；
-#     3) 执行 ./scripts/build-from-source.sh 生成 release/ 双槽安装器包与 Slot-B 内核镜像；
-#     4) 从 Stock OS 按 README Step 2 的 Option A（离线 scp）或 Option B（HTTP 直传）刷入，
-#        自动备份 boot_a/boot_b、为 Slot A 注入 GPIO 93 防砖头、刷入 Slot B 并重启进入
-#        Mwrt 7.3.9。
+#   严格按 README Step 1.1 → 1.2 → 1.3 从纯源码编译 Mwrt 7.3.9，产出：
+#     release/u60-install.sh
+#     release/mwrt-u60pro-7.3.9-installer.tar.gz
+#     release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256
+#     kernel-7.3.9/mwrt-7.3.9-boot.img
+#   并作为 Actions Artifact 上传；Step 2 刷入在设备原厂系统按 README 手动执行。
 #
 # 前置条件（Prerequisites）:
-#   - README Step 1.1：Ubuntu 22.04/24.04，x86_64 或 aarch64，>=60GB 空闲空间，sudo/apt，
-#     以及 README apt 包列表（build-essential clang lld llvm flex bison gawk gettext git curl
-#     wget rsync unzip xz-utils file python3 python3-distutils-extra python3-setuptools
-#     libncurses-dev libssl-dev zlib1g-dev swig golang-go）。
-#   - README Step 1.2：设备为 U60 Pro (MU5250) 的 Stock OS（推荐 V1.0.0B31，兼容 B27/B28 等
-#     同代 V1.0.0 底包），root SSH 或 WebSSH 可用；专有固件不随仓库分发，必须由使用者自备：
-#       * extract_mode=ssh     ：运行器能访问设备 192.168.0.1（默认）且已配置 root 免密/密钥 SSH；
-#       * extract_mode=archive ：提供 u60-fw.tar.gz 的 URL 或运行器本地路径（可选 SHA-256）。
-#   - README Step 2：设备处于 Stock OS，root SSH/WebSSH 已开启，电量 >= 30%，已接受变砖风险并
-#     具备 Fastboot/EDL 救砖能力。
-#   - GitHub Actions 额外前置（README 未写，见下方“歧义与缺失信息”）：
-#       * 需要自托管（self-hosted）Ubuntu 运行器：GitHub-hosted 运行器磁盘 < 60GB 且通常无法
-#         访问局域网设备 192.168.0.1；除非你使用更大磁盘的运行器或把设备映射到公网。
-#       * 自动化 SSH 需要免交互密钥认证；README 未说明原厂 SSH 是密码还是密钥认证。
-#       * 固件归档/构建产物（release/）是按 README 产物；Actions 不会也不应把专有固件提交进仓库。
+#   - GitHub Actions ubuntu-24.04 运行器；
+#   - 仓库内已提交一机一用的原厂固件归档 ./u60-fw.tar.gz（含 amss20.bin /
+#     phy_ucode20.elf / bdwlan.elf / regdb.bin，regulatory.db 按 README 脚本为可选）；
+#   - README Step 1.1 的 apt 依赖（工作流内直接安装）。
 #
-# 操作步骤、输入/输出与检查点（Steps / Inputs / Outputs / Checkpoints）:
-#   Step 1.1a 检出仓库
-#     Input : 仓库代码； Output: GITHUB_WORKSPACE 工作副本
-#     Checkpoint: actions/checkout@v4 成功（clean:false 以保留自托管运行器上已提取的固件/产物）
-#   Step 1.1b Preflight（stage=all|preflight）
-#     Input : 运行器 OS/架构/磁盘/命令与库； Output: 校验通过或失败退出
-#     Checkpoint: Ubuntu 22.04/24.04、x86_64|aarch64、仓库与构建目录所在文件系统 >=60GiB、
-#                 README apt 列表对应命令/头文件/setuptools 齐全；可选 install_deps=true 执行 README apt 安装
-#   Step 1.2a 准备固件归档（extract_mode=archive，stage=all|extract）
-#     Input : firmware_archive（本地路径或 http(s) URL）、firmware_archive_sha256（可选）
-#     Output: 运行器上的 u60-fw.tar.gz 路径（步骤输出 path）
-#     Checkpoint: 文件存在/下载成功；如提供 SHA-256 则 sha256sum -c 通过
-#   Step 1.2b 提取原厂固件（README Step 1.2，stage=all|extract）
-#     Input : root@<device_ip>（ssh）或 u60-fw.tar.gz（archive）
+# 步骤、输入/输出与检查点:
+#   Step 1.1 检出仓库 + 安装 README apt 依赖
+#     Input : 仓库（含 u60-fw.tar.gz）； Output: 完整工具链与工作区
+#     Checkpoint: apt install 退出码 0
+#   Step 1.2 从仓库内 u60-fw.tar.gz 导入原厂固件（README Step 1.2 归档路径）
+#     Input : ./u60-fw.tar.gz
 #     Output: kernel-7.3.9/fw_raw/{bdwlan.elf,regdb.bin}
 #             kernel-7.3.9/fw/ath12k/WCN7850/hw2.0/{amss.bin,m3.bin,board-2.bin}
-#             可选 kernel-7.3.9/fw/regulatory.db
-#     Checkpoint: ./scripts/extract-stock-firmware.sh 退出码 0（含 regdb 校验输出），上述 5 个必需文件非空
-#   Step 1.3 纯源码构建（README Step 1.3，stage=all|build）
-#     Input : 仓库 + Step 1.2 固件 + Step 1.1 依赖
-#     Output: release/u60-install.sh、release/mwrt-u60pro-7.3.9-installer.tar.gz、
-#             release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256、kernel-7.3.9/mwrt-7.3.9-boot.img
-#     Checkpoint: ./scripts/build-from-source.sh 退出码 0；四个产物非空；
-#                 (cd release && sha256sum -c mwrt-u60pro-7.3.9-installer.tar.gz.sha256) 通过
-#   Step 1.3b 上传 Artifact：把 release/ 产物上传为本次运行 Artifact（仅便于下载/复核，不代替本地校验）
-#   Step 2.0 刷入前检查点（stage=all|flash）
-#     Input : release/ 产物 + confirm_flash=yes
-#     Output: skip_flash=true|false（steps.flash_gate.outputs.skip_flash）
-#     Checkpoint: flash_mode=none 时跳过；否则 confirm_flash=yes、release 产物齐全且 SHA-256 通过；
-#                 http 模式要求合法 host_ip/http_port
-#   Step 2.1 Option A 离线刷入（README Step 2 Option A，flash_mode=offline）
-#     Input : release/u60-install.sh、release/mwrt-u60pro-7.3.9-installer.tar.gz、设备 root SSH
-#     Output: 设备安装器输出日志；设备自动重启进入 Mwrt 7.3.9 (Slot B)
-#     Checkpoint: 22 端口可达、scp 上传成功；安装器打印“双槽刷入完成”标志；SSH 因重启返回 255 属正常
-#   Step 2.2 Option B HTTP 直传（README Step 2 Option B，flash_mode=http）
-#     Input : release/、host_ip（README 示例 192.168.0.2）、http_port、设备 root SSH
-#     Output: 同上
-#     Checkpoint: python3 -m http.server 在 host_ip:http_port 可访问 release/u60-install.sh；
-#                 设备端 wget|sh 执行并打印完成标志
-#   Step 3 结果汇总与刷入后验证提示（always）
-#     Output: Actions Job Summary + 控制台说明；刷入后需按 README 访问 WebUI/SSH/槽位确认
+#     Checkpoint: ./scripts/extract-stock-firmware.sh --from-archive 退出码 0，5 个必需文件非空
+#   Step 1.3 纯源码构建（README Step 1.3）
+#     Input : 仓库 + Step 1.2 固件； Output: 上述 4 个 release/kernel 产物
+#     Checkpoint: ./scripts/build-from-source.sh 退出码 0；4 个产物非空；sha256sum -c 通过
+#   Step 1.3b 上传 release 产物为 Actions Artifact（便于下载后按 README Step 2 刷入）
 #
 # 完成标准（Completion Criteria）:
-#   C1 编译主机满足 README Step 1.1（脚本预检通过）；
-#   C2 Step 1.2 输出 5 个必需固件/校准产物存在且非空；
-#   C3 Step 1.3 输出 release/ 三个文件 + kernel-7.3.9/mwrt-7.3.9-boot.img，安装包 SHA-256 校验通过；
-#   C4 Step 2 安装器执行完成并打印完成标志，设备重启进入 Mwrt 7.3.9 (Slot B)；
-#   C5 设备重启后：http://mwrt.me 或 http://<设备LAN IP>、http://mwrt.me/u60/ 可访问；
-#      ssh root@mwrt.me 可登录（默认密码 admin 或安装时设置）；/data/openwrt-custom/bin/u60-bootctl status
-#      显示槽位正确；/data/openwrt-custom/state/stock-boot-{a,b}-orig.img.gz 备份存在。
-#   （README 未给出安装器成功退出码/精确等待时间，故 C4/C5 需人工在重启后确认，见 Job Summary。）
+#   - 工作流成功结束且 Artifact 包含上述 4 个产物；
+#   - 安装包 SHA-256 与 release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256 一致。
 #
-# 歧义与缺失信息（READ BELOW —— 详见第 3 步 Job Summary 的“歧义与缺失信息”表）:
-#   A1 WebSSH 打包路径：README 用 -C / firmware/image/kiwi/... 与 lib/firmware/regulatory.db；
-#      实测 UFI-TOOLS WebSSH 命名空间下 /firmware 为空，文件实际位于 /proc/1/root/firmware/image/kiwi，
-#      且 regulatory.db 不存在（extract 脚本将其视为可选）。本工作流默认使用 extract-stock-firmware.sh
-#      自动探测（支持 /proc/1/root 与 mmcblk0p1 回退），或 archive 导入；手动打包需用 /proc/1/root 前缀。
-#   A2 设备/主机 IP 硬编码：README 示例 192.168.0.1 / 192.168.0.2；实际网段可能不同（本次实测设备为
-#      192.168.60.1）。本工作流参数化 device_ip / host_ip，默认值仍按 README。
-#   A3 刷入后管理 IP 与 mwrt.me DNS：README 称迁移 Stock LAN 网段设置，但只给 192.168.0.1 示例；
-#      实际 IP 取决于原厂网段，且 mwrt.me 依赖设备内置 DNS。需按实际 LAN IP 验证并刷新客户端 DNS/DHCP。
-#   A4 安装器交互：README 未说明密码设置提示（默认 admin/12s 超时）与非 B31 风险确认（需要交互输入 YES；
-#      非交互仅支持 -y/--yes，README 未记录）。Actions 无交互终端：B31 底包可自动采用默认密码 admin；
-#      非 B31 会在非交互模式失败并提示需显式 -y，此时需人工在设备终端确认或调整工作流。
-#   A5 前置条件缺少可执行检查：README 未给查看原厂版本号/电量/root SSH/WebSSH 状态的命令，本工作流仅做
-#      人工确认 confirm_flash=yes 与自托管运行器网络可达性检查。
-#   A6 依赖列表不完整：README Step 1.1 apt 列表不含 openssh-client（Step 2 的 scp/ssh 需要）；
-#      未说明网络代理与构建耗时；60GB 未说明挂载点/GB 口径；GitHub-hosted runner 14GB 磁盘不满足。
-#   A7 .sha256 文件：构建产出 .sha256，但 README Option A 只上传两个文件，未说明是否需上传/设备校验；
-#      本工作流仅在运行器本地 sha256sum -c 校验后再上传 README 指定的两个文件。
-#   A8 卸载脚本持久性：README 卸载命令 sh /tmp/u60-install.sh --uninstall --purge 假设 /tmp 内脚本仍存在，
-#      但 /tmp 重启会清空（实测该设备 /tmp 为 tmpfs），README 未说明需重新上传。
-#   A9 成功判定缺失：README 未定义安装器成功日志文本/退出码/重启等待时长；本工作流检查仓库安装器自身打印的
-#      “双槽刷入完成”标志，SSH 因重启断开返回非 0 不单独判失败；最终以 WebUI/SSH/槽位状态人工确认为准。
-#   A10 纯 WebSSH（无 22 端口）：README 同时允许 root SSH 或 WebSSH，但 Option A/B 依赖 scp 或 wget；
-#      未说明仅 WebSSH 时如何上传安装器。本工作流无法代替浏览器操作 WebSSH，会明确报错并给出在 WebSSH 中
-#      应执行的命令/上传步骤。
+# 与 README 的说明/差异（按需求简化）:
+#   - README WebSSH 打包命令在 /proc/1/root 命名空间等设备上存在路径差异且
+#     regulatory.db 可能不存在；本仓库的 u60-fw.tar.gz 仅包含脚本必选的 4 个文件。
+#   - README Step 1.1 的 ≥60GB 磁盘要求不在工作流中检查（按用户要求移除该检查）。
+#   - README Step 2 刷入（Option A 离线 scp / Option B HTTP 直传）不在 Actions 中执行，
+#     需下载 Artifact 后在设备 Stock OS 中按 README 手动执行。
 # ==============================================================================
 
-name: "U60 Pro (MU5250) · README 纯源码编译与双槽刷入工作流"
+name: "U60 Pro (MU5250) · README 纯源码编译"
 
 on:
   workflow_dispatch:
-    inputs:
-      stage:
-        description: "执行 README 阶段（all=1.1→1.2→1.3→2，flash 仅刷入，build 仅构建，extract 仅提取，preflight 仅检查）"
-        required: true
-        type: choice
-        default: all
-        options:
-          - all
-          - preflight
-          - extract
-          - build
-          - flash
-      runner_labels:
-        description: "GitHub 运行器标签（JSON 数组；README 要求 Ubuntu 22.04/24.04、>=60GB 磁盘且可访问设备；GitHub-hosted 不满足 >=60GB/局域网设备）"
-        required: true
-        type: string
-        default: '["self-hosted","Linux"]'
-      device_ip:
-        description: "原厂 Stock OS 设备 IP（README 默认 192.168.0.1；实测网段可能不同）"
-        required: true
-        type: string
-        default: "192.168.0.1"
-      extract_mode:
-        description: "固件提取方式：ssh=README 主推直连 root@设备；archive=导入 WebSSH 打包的 u60-fw.tar.gz"
-        required: true
-        type: choice
-        default: ssh
-        options:
-          - ssh
-          - archive
-      firmware_archive:
-        description: "extract_mode=archive 时必填：运行器可访问的 u60-fw.tar.gz 本地路径或 http(s) URL"
-        required: false
-        type: string
-        default: ""
-      firmware_archive_sha256:
-        description: "可选：u60-fw.tar.gz 的 SHA-256（64 位十六进制），提供时导入前校验"
-        required: false
-        type: string
-        default: ""
-      install_deps:
-        description: "Preflight 缺少依赖时是否执行 README Step 1.1 的 apt 安装命令"
-        required: false
-        type: boolean
-        default: false
-      flash_mode:
-        description: "刷入方式：none=仅构建不刷入；offline=README Option A（推荐）；http=README Option B"
-        required: true
-        type: choice
-        default: none
-        options:
-          - none
-          - offline
-          - http
-      host_ip:
-        description: "flash_mode=http 必填：编译机/自托管运行器在局域网的 IP（README 示例 192.168.0.2）"
-        required: false
-        type: string
-        default: ""
-      http_port:
-        description: "flash_mode=http 时的 HTTP 端口（README 示例 8000）"
-        required: false
-        type: string
-        default: "8000"
-      confirm_flash:
-        description: "刷入前确认：已确认设备为 Stock OS(B31 推荐)、root SSH/WebSSH 开启、电量>=30%、接受变砖风险并具备救砖能力，才选 yes"
-        required: true
-        type: choice
-        default: no
-        options:
-          - no
-          - yes
 
 permissions:
   contents: read
 
-concurrency:
-  group: u60-readme-workflow-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  u60-readme-workflow:
-    name: "README Step 1.1→Step 2 (${{ inputs.stage }})"
-    runs-on: ${{ fromJSON(inputs.runner_labels) }}
-    timeout-minutes: 720
+  build-mwrt-7-3-9:
+    name: "README Step 1.1-1.3 编译并打包 release"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
     steps:
-      - name: "0. 输出工作流目标、前置条件、步骤输入输出/检查点、完成标准与 README 歧义"
-        env:
-          IN_STAGE: ${{ inputs.stage }}
-          IN_RUNNER_LABELS: ${{ inputs.runner_labels }}
-          IN_DEVICE_IP: ${{ inputs.device_ip }}
-          IN_EXTRACT_MODE: ${{ inputs.extract_mode }}
-          IN_ARCHIVE: ${{ inputs.firmware_archive }}
-          IN_INSTALL_DEPS: ${{ inputs.install_deps }}
-          IN_FLASH_MODE: ${{ inputs.flash_mode }}
-          IN_HOST_IP: ${{ inputs.host_ip }}
-          IN_HTTP_PORT: ${{ inputs.http_port }}
-          IN_CONFIRM_FLASH: ${{ inputs.confirm_flash }}
-        run: |
-          set -euo pipefail
-          {
-            echo "# U60 Pro (MU5250) README 可执行工作流"
-            echo ""
-            echo "## 本次运行输入"
-            echo "- stage: \`${IN_STAGE}\`"
-            echo "- runner_labels: \`${IN_RUNNER_LABELS}\`"
-            echo "- device_ip: \`${IN_DEVICE_IP}\`"
-            echo "- extract_mode: \`${IN_EXTRACT_MODE}\`"
-            echo "- firmware_archive: \`${IN_ARCHIVE:-<empty>}\`"
-            echo "- install_deps: \`${IN_INSTALL_DEPS}\`"
-            echo "- flash_mode: \`${IN_FLASH_MODE}\`"
-            echo "- host_ip: \`${IN_HOST_IP:-<empty>}\` http_port: \`${IN_HTTP_PORT}\`"
-            echo "- confirm_flash: \`${IN_CONFIRM_FLASH}\`"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-          cat >> "$GITHUB_STEP_SUMMARY" <<'SUMMARY_EOF'
-          ## 目标（Goal）
-          严格按 README（`README.md` / `README.zh-CN.md`）从纯源码完成 U60 Pro（MU5250）Mwrt 7.3.9 编译与双槽位刷入：
-          Step 1.1 准备编译主机 → Step 1.2 提取自己设备上的 WCN7850 固件/校准 → Step 1.3 运行 `./scripts/build-from-source.sh`
-          生成 `release/` 安装包与 Slot-B 内核镜像 → Step 2 从原厂 Stock OS 以 Option A（离线 scp，推荐）或 Option B（HTTP 直传）
-          运行 `u60-install.sh` 完成备份/防砖补丁/刷入/切换重启。
-
-          ## 前置条件（Prerequisites）
-          - 运行器：Ubuntu 22.04/24.04，x86_64 或 aarch64，仓库与构建目录所在文件系统 **≥60GB 空闲**，可 `sudo apt`，可访问 GitHub/kernel.org 等下载源。
-          - 设备：U60 Pro（MU5250）运行 **Stock OS**，推荐 `V1.0.0B31`（兼容 B27/B28 等 V1.0.0 底包），root SSH 或 WebSSH 可用。
-          - 固件：仓库不分发专有无线固件；需自备 root SSH 直连设备，或提供 `u60-fw.tar.gz`（本地路径/URL）。
-          - 刷入前：设备电量 **≥30%**，接受变砖风险并具备 Fastboot/EDL 救砖能力，只有确认后把 `confirm_flash` 设为 `yes`。
-          - GitHub Actions 额外要求：需自托管 runner（GitHub-hosted 默认 14GB 磁盘不满足 60GB，且通常无法访问局域网 192.168.0.1），并配置免交互 SSH 密钥；详见下方“歧义与缺失信息”。
-
-          ## 操作步骤、输入/输出与检查点
-          | 步骤 | README 对应 | 输入 | 输出 | 检查点 |
-          | :--- | :--- | :--- | :--- | :--- |
-          | 1.1a 检出仓库 | Step 1.1 clone | 仓库 | 工作区副本 | checkout 成功（clean:false 保留既有固件/产物） |
-          | 1.1b Preflight | Step 1.1 | 运行器 OS/架构/磁盘/依赖 | 通过/失败 | Ubuntu 22.04/24.04 + x86_64/aarch64 + ≥60GiB + README apt 依赖齐全 |
-          | 1.2a 准备归档（archive） | Step 1.2 WebSSH 变体 | firmware_archive / sha256 | 运行器上的 u60-fw.tar.gz | 文件存在；可选 SHA-256 校验通过 |
-          | 1.2b 提取固件 | Step 1.2 | root@设备 或 u60-fw.tar.gz | `fw_raw/{bdwlan.elf,regdb.bin}`、`hw2.0/{amss.bin,m3.bin,board-2.bin}`、可选 `fw/regulatory.db` | extract 脚本退出 0，5 个必需文件非空 |
-          | 1.3 构建 | Step 1.3 | 仓库 + 固件 + 依赖 | `release/u60-install.sh`、`release/mwrt-u60pro-7.3.9-installer.tar.gz`、`.sha256`、`mwrt-7.3.9-boot.img` | 构建退出 0；产物存在；`sha256sum -c` 通过 |
-          | 1.3b 上传 Artifact | 工作流扩展 | release 产物 | Actions Artifact | `if-no-files-found: error` |
-          | 2.0 刷入前检查 | Step 2 前提 | release + confirm_flash | `skip_flash` | `flash_mode=none` 跳过；否则 `confirm_flash=yes` 且产物/SHA-256 通过 |
-          | 2.1 Option A 离线刷入 | Step 2 Option A（推荐） | 两个 release 文件 + root SSH | 安装器日志 + 设备重启进入 Mwrt 7.3.9 | 22 端口可达、scp 成功、安装器打印完成标志 |
-          | 2.2 Option B HTTP | Step 2 Option B | release/ + host_ip:http_port + root SSH | 同上 | HTTP 服务可访问 u60-install.sh、设备 wget\|sh 打印完成标志 |
-          | 3 汇总 | Access/Switching | 运行结果 | Job Summary | 列出刷入后验证步骤与缺失信息 |
-
-          ## 完成标准（Completion Criteria）
-          - [ ] C1 Preflight 通过（Ubuntu 版本、架构、≥60GiB、README 依赖）。
-          - [ ] C2 5 个必需固件/校准产物存在且非空。
-          - [ ] C3 `release/` 三个产物与 `kernel-7.3.9/mwrt-7.3.9-boot.img` 存在，安装包 `sha256sum -c` 通过。
-          - [ ] C4 安装器打印“双槽刷入完成”并触发重启，设备进入 Mwrt 7.3.9（Slot B）。
-          - [ ] C5 重启后：桌面 `http://mwrt.me` 或 `http://<设备LAN IP>`、移动 `http://mwrt.me/u60/` 可访问；`ssh root@mwrt.me` 可登录；`/data/openwrt-custom/bin/u60-bootctl status` 槽位正确；`/data/openwrt-custom/state/stock-boot-{a,b}-orig.img.gz` 备份存在。
-
-          ## README 歧义与缺失信息（需补充）
-          - **A1 WebSSH 打包路径**：README 的 `tar -C / firmware/image/kiwi/... lib/firmware/regulatory.db` 在 UFI-TOOLS WebSSH 命名空间中 `/firmware` 为空，实测路径为 `/proc/1/root/firmware/image/kiwi/...`，且 `regulatory.db` 不存在（脚本视为可选）。本工作流用 extract 脚本自动探测或 archive 导入；手动打包需用 `/proc/1/root` 前缀。
-          - **A2 IP 硬编码**：README 示例 `192.168.0.1`（设备）与 `192.168.0.2`（编译机）；实际网段可能不同。本工作流参数化 `device_ip` / `host_ip`。
-          - **A3 刷入后 IP/DNS**：README 说迁移原厂 LAN 网段但访问表只给 `192.168.0.1`/`mwrt.me`；实际管理 IP 取决于原厂网段，`mwrt.me` 依赖设备 DNS，客户端可能需要刷新 DHCP/DNS。
-          - **A4 安装器交互**：密码输入（默认 admin）、非 B31 风险确认需交互输入 YES（非交互需 `-y/--yes`，README 未记录）。Actions 无交互终端：B31 可自动默认 admin；非 B31 将失败，需人工处理。
-          - **A5 前置条件无命令**：README 未给查看原厂版本/电量/SSH 状态的命令，本工作流只能要求 `confirm_flash=yes` 人工确认。
-          - **A6 依赖/资源缺口**：README apt 列表缺少 `openssh-client`（scp/ssh 需要）；未说明代理、耗时、60GB 的挂载点与 GB/GiB 口径；GitHub-hosted runner 不满足 60GB。
-          - **A7 `.sha256` 文件**：README 产出 `.sha256` 但 Option A 仅 scp 两个文件，未说明是否上传/校验；工作流仅在运行器本地校验。
-          - **A8 卸载脚本**：README 卸载命令依赖 `/tmp/u60-install.sh`，但 `/tmp` 重启清空，需重新上传（README 未说明）。
-          - **A9 成功判定**：README 未定义安装器退出码/成功日志/重启等待时间；本工作流检查仓库安装器打印的“双槽刷入完成”，SSH 因重启返回 255 不单独判失败，C5 需人工确认。
-          - **A10 纯 WebSSH 无 22 端口**：README 允许 WebSSH，但 Option A/B 需 scp/wget；Actions 无法代替浏览器 WebSSH 操作，将明确报错并给出命令，需人工处理上传。
-          SUMMARY_EOF
-
-      - name: "1.1a 检出仓库（README Step 1.1 clone；clean:false 保留固件与构建产物）"
+      - name: "Step 1.1a 检出仓库（含 u60-fw.tar.gz）"
         uses: actions/checkout@v4
-        with:
-          clean: false
 
-      - name: "1.1b Preflight：Ubuntu 22.04/24.04、架构、≥60GiB、README apt 依赖检查"
-        id: preflight
-        if: ${{ inputs.stage == 'all' || inputs.stage == 'preflight' }}
-        env:
-          INSTALL_DEPS: ${{ inputs.install_deps }}
+      - name: "Step 1.1b 安装 README Step 1.1 apt 依赖"
         run: |
           set -euo pipefail
-          echo "==> [README Step 1.1] 编译主机前置条件检查"
-          if [ ! -r /etc/os-release ]; then
-            echo "::error::无法读取 /etc/os-release；README Step 1.1 要求 Ubuntu 22.04/24.04 构建主机。"
-            exit 1
-          fi
-          . /etc/os-release
-          if [ "${ID:-}" != "ubuntu" ] || { [ "${VERSION_ID:-}" != "22.04" ] && [ "${VERSION_ID:-}" != "24.04" ]; }; then
-            echo "::error::README Step 1.1 要求 Ubuntu 22.04 或 24.04；当前为 ${PRETTY_NAME:-unknown}。"
-            exit 1
-          fi
-          arch="$(uname -m)"
-          case "$arch" in
-            x86_64|aarch64) ;;
-            *)
-              echo "::error::README Step 1.1 要求 x86_64 或 aarch64；当前为 ${arch}。"
-              exit 1
-              ;;
-          esac
-          echo "[ OK ] OS=${PRETTY_NAME:-Ubuntu} arch=${arch}"
+          sudo apt update
+          sudo apt install -y build-essential clang lld llvm flex bison gawk gettext \
+            git curl wget rsync unzip xz-utils file python3 python3-distutils-extra \
+            python3-setuptools libncurses-dev libssl-dev zlib1g-dev swig golang-go
 
-          need_kib=$((60 * 1024 * 1024))
-          work_dir_path="${WORK_DIR:-$PWD/build/work}"
-          for pair in "仓库目录:$PWD" "构建工作目录:$work_dir_path"; do
-            label="${pair%%:*}"
-            path="${pair#*:}"
-            while [ ! -d "$path" ] && [ "$path" != "/" ]; do
-              path="$(dirname "$path")"
-            done
-            free_kib="$(df -Pk "$path" | awk 'NR==2 {print $4}')"
-            free_gib="$(awk -v k="$free_kib" 'BEGIN {printf "%.1f", k/1048576}')"
-            echo "[INFO] ${label}（${path}）可用空间：${free_gib} GiB（README 要求 ≥60GB；本检查按 60 GiB 严格判定）"
-            if [ "$free_kib" -lt "$need_kib" ]; then
-              echo "::error::README Step 1.1 要求 ≥60GB 空闲磁盘；${label} 仅剩 ${free_gib} GiB。GitHub-hosted runner 默认不满足，请使用自托管/更大磁盘运行器。"
-              exit 1
-            fi
+      - name: "Step 1.2 从仓库 u60-fw.tar.gz 导入原厂固件（README Step 1.2）"
+        run: |
+          set -euo pipefail
+          [ -f u60-fw.tar.gz ] || { echo "::error::缺少仓库内 u60-fw.tar.gz"; exit 1; }
+          ./scripts/extract-stock-firmware.sh --from-archive ./u60-fw.tar.gz
+          for f in \
+            kernel-7.3.9/fw/ath12k/WCN7850/hw2.0/amss.bin \
+            kernel-7.3.9/fw/ath12k/WCN7850/hw2.0/m3.bin \
+            kernel-7.3.9/fw/ath12k/WCN7850/hw2.0/board-2.bin \
+            kernel-7.3.9/fw_raw/bdwlan.elf \
+            kernel-7.3.9/fw_raw/regdb.bin; do
+            [ -s "$f" ] || { echo "::error::缺少固件产物：$f"; exit 1; }
+            echo "[ OK ] $f"
           done
-          echo "[ OK ] 磁盘空间检查通过"
 
-          missing=()
-          collect_missing() {
-            missing=()
-            local kind name pkg
-            while read -r kind name pkg; do
-              [ -n "${kind:-}" ] || continue
-              case "$kind" in
-                cmd)
-                  command -v "$name" >/dev/null 2>&1 || missing+=("命令 ${name}（软件包 ${pkg}）")
-                  ;;
-                file)
-                  [ -e "$name" ] || missing+=("文件 ${name}（软件包 ${pkg}）")
-                  ;;
-              esac
-            done <<'DEPS_EOF'
-          cmd gcc build-essential
-          cmd g++ build-essential
-          cmd make build-essential
-          cmd clang clang
-          cmd ld.lld lld
-          cmd llvm-ar llvm
-          cmd flex flex
-          cmd bison bison
-          cmd gawk gawk
-          cmd msgfmt gettext
-          cmd git git
-          cmd curl curl
-          cmd wget wget
-          cmd rsync rsync
-          cmd unzip unzip
-          cmd xz xz-utils
-          cmd file file
-          cmd python3 python3
-          cmd swig swig
-          cmd go golang-go
-          file /usr/include/ncurses.h libncurses-dev
-          file /usr/include/openssl/ssl.h libssl-dev
-          file /usr/include/zlib.h zlib1g-dev
-          DEPS_EOF
-            if ! python3 -c 'import setuptools' >/dev/null 2>&1; then
-              missing+=("Python 模块 setuptools（软件包 python3-setuptools）")
-            fi
-          }
-
-          collect_missing
-          if [ "${#missing[@]}" -gt 0 ]; then
-            echo "[WARN] 缺少 README Step 1.1 依赖："
-            printf '  - %s\n' "${missing[@]}"
-            if [ "${INSTALL_DEPS}" = "true" ]; then
-              echo "==> 执行 README Step 1.1 apt 安装命令"
-              if [ "$(id -u)" -eq 0 ]; then
-                apt update
-                apt install -y build-essential clang lld llvm flex bison gawk gettext \
-                  git curl wget rsync unzip xz-utils file python3 python3-distutils-extra \
-                  python3-setuptools libncurses-dev libssl-dev zlib1g-dev swig golang-go
-              else
-                command -v sudo >/dev/null 2>&1 || { echo "::error::缺少 sudo，无法自动安装依赖。"; exit 1; }
-                sudo apt update
-                sudo apt install -y build-essential clang lld llvm flex bison gawk gettext \
-                  git curl wget rsync unzip xz-utils file python3 python3-distutils-extra \
-                  python3-setuptools libncurses-dev libssl-dev zlib1g-dev swig golang-go
-              fi
-              collect_missing
-              if [ "${#missing[@]}" -gt 0 ]; then
-                printf '  - 仍缺少：%s\n' "${missing[@]}"
-                echo "::error::README Step 1.1 依赖安装后仍不完整。"
-                exit 1
-              fi
-            else
-              echo "::error::缺少 README Step 1.1 依赖；请将 install_deps 设为 true 重新运行，或在运行器手动执行 README apt 命令。"
-              exit 1
-            fi
-          fi
-          echo "[ OK ] README Step 1.1 依赖检查通过"
-
-          for f in scripts/extract-stock-firmware.sh scripts/build-from-source.sh; do
-            [ -x "$f" ] || { echo "::error::脚本不可执行：${f}（需要 chmod +x）"; exit 1; }
-            [ -f "$f" ] || { echo "::error::缺少仓库文件：${f}"; exit 1; }
-          done
-          echo "[ OK ] README Step 1.1 检查点通过"
-
-      - name: "1.2a 准备固件归档（extract_mode=archive：本地路径或 URL + 可选 SHA-256）"
-        id: firmware_archive
-        if: ${{ (inputs.stage == 'all' || inputs.stage == 'extract') && inputs.extract_mode == 'archive' }}
-        env:
-          ARCHIVE_INPUT: ${{ inputs.firmware_archive }}
-          ARCHIVE_SHA256: ${{ inputs.firmware_archive_sha256 }}
+      - name: "Step 1.3 纯源码构建并校验 release 产物（README Step 1.3）"
         run: |
           set -euo pipefail
-          echo "==> 准备 WebSSH 固件归档（README Step 1.2 归档导入路径）"
-          if [ -z "$ARCHIVE_INPUT" ]; then
-            echo "::error::extract_mode=archive 但 firmware_archive 为空；请填写运行器可访问的 u60-fw.tar.gz 路径或 http(s) URL。"
-            exit 1
-          fi
-          case "$ARCHIVE_INPUT" in
-            http://*|https://*)
-              command -v curl >/dev/null 2>&1 || { echo "::error::下载归档需要 curl。"; exit 1; }
-              mkdir -p "$RUNNER_TEMP/u60-fw"
-              ARCHIVE_FILE="$RUNNER_TEMP/u60-fw/u60-fw.tar.gz"
-              echo "[INFO] 下载 ${ARCHIVE_INPUT} -> ${ARCHIVE_FILE}"
-              curl -fL --retry 3 --connect-timeout 20 -o "$ARCHIVE_FILE" "$ARCHIVE_INPUT"
-              ;;
-            *)
-              ARCHIVE_FILE="$ARCHIVE_INPUT"
-              ;;
-          esac
-          [ -f "$ARCHIVE_FILE" ] || { echo "::error::固件归档不存在：${ARCHIVE_FILE}"; exit 1; }
-          if [ -n "$ARCHIVE_SHA256" ]; then
-            printf '%s  %s\n' "$ARCHIVE_SHA256" "$ARCHIVE_FILE" | sha256sum -c -
-          fi
-          archive_size="$(wc -c < "$ARCHIVE_FILE" | tr -d ' ')"
-          echo "[ OK ] 归档就绪：${ARCHIVE_FILE}（${archive_size} 字节）"
-          echo "path=${ARCHIVE_FILE}" >> "$GITHUB_OUTPUT"
-
-      - name: "1.2b 提取原厂无线固件与校准并生成 board-2.bin（README Step 1.2）"
-        id: extract
-        if: ${{ inputs.stage == 'all' || inputs.stage == 'extract' }}
-        env:
-          EXTRACT_MODE: ${{ inputs.extract_mode }}
-          DEVICE_IP: ${{ inputs.device_ip }}
-          ARCHIVE_PATH: ${{ steps.firmware_archive.outputs.path }}
-        run: |
-          set -euo pipefail
-          echo "==> [README Step 1.2] 提取原厂 WCN7850 固件/校准"
-          if [ "$EXTRACT_MODE" = "ssh" ]; then
-            echo "[INFO] 方式 1（README 主推）：./scripts/extract-stock-firmware.sh root@${DEVICE_IP}"
-            echo "[INFO] 前置：设备处于 Stock OS、root SSH 可用且此运行器已配置免密/密钥认证并可访问设备网络。"
-            ./scripts/extract-stock-firmware.sh "root@${DEVICE_IP}"
-          else
-            [ -n "$ARCHIVE_PATH" ] || { echo "::error::未取得归档路径，请检查 1.2a 步骤。"; exit 1; }
-            echo "[INFO] 方式 2（WebSSH 归档导入）：./scripts/extract-stock-firmware.sh --from-archive ${ARCHIVE_PATH}"
-            ./scripts/extract-stock-firmware.sh --from-archive "$ARCHIVE_PATH"
-          fi
-
-          required=(
-            kernel-7.3.9/fw/ath12k/WCN7850/hw2.0/amss.bin
-            kernel-7.3.9/fw/ath12k/WCN7850/hw2.0/m3.bin
-            kernel-7.3.9/fw/ath12k/WCN7850/hw2.0/board-2.bin
-            kernel-7.3.9/fw_raw/bdwlan.elf
-            kernel-7.3.9/fw_raw/regdb.bin
-          )
-          for f in "${required[@]}"; do
-            if [ ! -s "$f" ]; then
-              echo "::error::README Step 1.2 输出缺失或为空：${f}"
-              exit 1
-            fi
-            echo "[ OK ] ${f}（$(wc -c < "$f" | tr -d ' ') 字节）"
-          done
-          if [ -s kernel-7.3.9/fw/regulatory.db ]; then
-            echo "[INFO] 可选 regulatory.db 已导入：kernel-7.3.9/fw/regulatory.db"
-          else
-            echo "[INFO] 可选 regulatory.db 不存在（extract-stock-firmware.sh 将其视为可选，不影响构建）。"
-          fi
-          echo "[ OK ] README Step 1.2 检查点通过"
-
-      - name: "1.3 全自动纯源码构建并打包（README Step 1.3：./scripts/build-from-source.sh）"
-        id: build
-        if: ${{ inputs.stage == 'all' || inputs.stage == 'build' }}
-        run: |
-          set -euo pipefail
-          echo "==> [README Step 1.3] 执行 ./scripts/build-from-source.sh"
           ./scripts/build-from-source.sh
-
-          echo "==> 检查 README Step 1.3 输出"
-          outputs=(
-            release/u60-install.sh
-            release/mwrt-u60pro-7.3.9-installer.tar.gz
-            release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256
-            kernel-7.3.9/mwrt-7.3.9-boot.img
-          )
-          for f in "${outputs[@]}"; do
-            [ -s "$f" ] || { echo "::error::缺少构建产物：${f}"; exit 1; }
+          for f in \
+            release/u60-install.sh \
+            release/mwrt-u60pro-7.3.9-installer.tar.gz \
+            release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256 \
+            kernel-7.3.9/mwrt-7.3.9-boot.img; do
+            [ -s "$f" ] || { echo "::error::缺少构建产物：$f"; exit 1; }
           done
-          ls -lh "${outputs[@]}"
+          ls -lh release/u60-install.sh \
+            release/mwrt-u60pro-7.3.9-installer.tar.gz \
+            release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256 \
+            kernel-7.3.9/mwrt-7.3.9-boot.img
           ( cd release && sha256sum -c mwrt-u60pro-7.3.9-installer.tar.gz.sha256 )
-          echo "[ OK ] README Step 1.3 检查点通过：release/ 安装器包与 Slot-B 内核镜像已生成并校验"
 
-      - name: "1.3b 上传 release 构建产物（Actions Artifact，便于下载/复核）"
-        if: ${{ (inputs.stage == 'all' || inputs.stage == 'build') && success() }}
+      - name: "上传 release 构建产物 Artifact"
         uses: actions/upload-artifact@v4
         with:
-          name: mwrt-u60pro-7.3.9-release-${{ github.run_id }}
+          name: mwrt-u60pro-7.3.9-release
           path: |
             release/u60-install.sh
             release/mwrt-u60pro-7.3.9-installer.tar.gz
             release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256
             kernel-7.3.9/mwrt-7.3.9-boot.img
           if-no-files-found: error
-
-      - name: "2.0 刷入前检查点（README Step 2 前提 + confirm_flash + 产物/参数校验）"
-        id: flash_gate
-        if: ${{ inputs.stage == 'all' || inputs.stage == 'flash' }}
-        env:
-          FLASH_MODE: ${{ inputs.flash_mode }}
-          CONFIRM_FLASH: ${{ inputs.confirm_flash }}
-          HOST_IP: ${{ inputs.host_ip }}
-          HTTP_PORT: ${{ inputs.http_port }}
-        run: |
-          set -euo pipefail
-          echo "==> [README Step 2] 刷入前检查点"
-          if [ "$FLASH_MODE" = "none" ]; then
-            echo "[INFO] flash_mode=none：跳过 README Step 2 刷入（仅构建产物）。"
-            echo "skip_flash=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "skip_flash=false" >> "$GITHUB_OUTPUT"
-          if [ "$CONFIRM_FLASH" != "yes" ]; then
-            echo "::error::README Step 2 前提未确认。请确认：设备为 Stock OS（推荐 V1.0.0B31）、root SSH/WebSSH 已开启、电量 >= 30%、接受刷机变砖风险并具备 Fastboot/EDL 救砖能力；确认后将 confirm_flash 选择为 yes 重新运行。"
-            exit 1
-          fi
-          for f in \
-            release/u60-install.sh \
-            release/mwrt-u60pro-7.3.9-installer.tar.gz \
-            release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256 \
-            kernel-7.3.9/mwrt-7.3.9-boot.img; do
-            [ -s "$f" ] || { echo "::error::缺少刷机输入产物：${f}（请先执行 stage=build 或 stage=all；自托管 runner 需保持工作区产物）。"; exit 1; }
-          done
-          ( cd release && sha256sum -c mwrt-u60pro-7.3.9-installer.tar.gz.sha256 )
-          if [ "$FLASH_MODE" = "http" ]; then
-            [ -n "$HOST_IP" ] || { echo "::error::flash_mode=http 需要 host_ip（README 示例 192.168.0.2，填运行器/编译机局域网 IP）。"; exit 1; }
-            case "$HTTP_PORT" in
-              ''|*[!0-9]*) echo "::error::http_port 必须为数字端口（默认 8000）。"; exit 1 ;;
-            esac
-          fi
-          echo "[ OK ] 刷入前检查点通过（前提由操作者通过 confirm_flash=yes 确认）"
-
-      - name: "2.1 Option A 离线刷入（README 推荐）：scp 到 /tmp 并执行 sh /tmp/u60-install.sh --file"
-        id: flash_offline
-        if: ${{ (inputs.stage == 'all' || inputs.stage == 'flash') && inputs.flash_mode == 'offline' && steps.flash_gate.outputs.skip_flash == 'false' }}
-        env:
-          DEVICE_IP: ${{ inputs.device_ip }}
-        run: |
-          set -euo pipefail
-          echo "==> [README Step 2 Option A] 离线本地包刷入"
-          command -v ssh >/dev/null 2>&1 || { echo "::error::未找到 ssh（README Step 1.1 apt 列表未包含 openssh-client，请安装）。"; exit 1; }
-          command -v scp >/dev/null 2>&1 || { echo "::error::未找到 scp（请安装 openssh-client）。"; exit 1; }
-          if ! timeout 5 bash -c "exec 3<>/dev/tcp/${DEVICE_IP}/22" 2>/dev/null; then
-            echo "::error::无法连接 ${DEVICE_IP}:22。README Option A 需要 root SSH（scp/ssh）；若设备仅开启 WebSSH，请改用 flash_mode=http，或手动上传 release/u60-install.sh 与 release/mwrt-u60pro-7.3.9-installer.tar.gz 到 /tmp/ 后在 WebSSH 执行：sh /tmp/u60-install.sh --file /tmp/mwrt-u60pro-7.3.9-installer.tar.gz"
-            exit 1
-          fi
-          SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
-          echo "==> README Step 2 Option A (1/2): scp release/u60-install.sh release/mwrt-u60pro-7.3.9-installer.tar.gz root@${DEVICE_IP}:/tmp/"
-          scp "${SSH_OPTS[@]}" release/u60-install.sh release/mwrt-u60pro-7.3.9-installer.tar.gz "root@${DEVICE_IP}:/tmp/"
-          echo "==> README Step 2 Option A (2/2): sh /tmp/u60-install.sh --file /tmp/mwrt-u60pro-7.3.9-installer.tar.gz"
-          LOG="$RUNNER_TEMP/u60-flash-offline.log"
-          set +e
-          ssh "${SSH_OPTS[@]}" "root@${DEVICE_IP}" "sh /tmp/u60-install.sh --file /tmp/mwrt-u60pro-7.3.9-installer.tar.gz" 2>&1 | tee "$LOG"
-          rc=${PIPESTATUS[0]}
-          set -e
-          if grep -q "双槽刷入完成" "$LOG"; then
-            echo "[ OK ] 安装器已输出“双槽刷入完成”标志；ssh 返回码 ${rc}（设备自动重启导致 SSH 断开属 README 预期行为）。"
-            echo "[INFO] 请按 README 完成标准验证重启后的 WebUI/SSH/槽位状态（见 Job Summary）。"
-          else
-            echo "::error::安装器未输出“双槽刷入完成”标志（ssh 返回码 ${rc}）；未确认成功前请勿断电，检查上方设备日志（非 B31 底包在非交互模式会因风险确认失败，需人工处理）。"
-            exit 1
-          fi
-
-      - name: "2.2 Option B HTTP 直传刷入（README 备选）：python3 -m http.server + wget|sh --base-url"
-        id: flash_http
-        if: ${{ (inputs.stage == 'all' || inputs.stage == 'flash') && inputs.flash_mode == 'http' && steps.flash_gate.outputs.skip_flash == 'false' }}
-        env:
-          DEVICE_IP: ${{ inputs.device_ip }}
-          HOST_IP: ${{ inputs.host_ip }}
-          HTTP_PORT: ${{ inputs.http_port }}
-        run: |
-          set -euo pipefail
-          echo "==> [README Step 2 Option B] 局域网编译机 HTTP 直传刷入"
-          command -v python3 >/dev/null 2>&1 || { echo "::error::未找到 python3（README Step 2 Option B 需要）。"; exit 1; }
-          echo "==> README Step 2 Option B (1/2): python3 -m http.server ${HTTP_PORT} --directory release"
-          python3 -m http.server "$HTTP_PORT" --directory release >"$RUNNER_TEMP/u60-http.log" 2>&1 &
-          SERVER_PID=$!
-          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
-          ready=false
-          for _ in $(seq 1 20); do
-            if curl -fsS --max-time 2 -o /dev/null "http://${HOST_IP}:${HTTP_PORT}/u60-install.sh" 2>/dev/null; then
-              ready=true
-              break
-            fi
-            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-              echo "::error::HTTP 服务提前退出（端口 ${HTTP_PORT} 可能被占用，或 --directory release 不存在）。"
-              cat "$RUNNER_TEMP/u60-http.log" || true
-              exit 1
-            fi
-            sleep 0.5
-          done
-          if [ "$ready" != "true" ]; then
-            echo "::warning::无法通过 http://${HOST_IP}:${HTTP_PORT}/u60-install.sh 自检；请确认 host_ip 是运行器可达的局域网 IP。后续由设备实际 wget 判定。"
-          fi
-          command -v ssh >/dev/null 2>&1 || { echo "::error::未找到 ssh（请安装 openssh-client）。"; exit 1; }
-          if ! timeout 5 bash -c "exec 3<>/dev/tcp/${DEVICE_IP}/22" 2>/dev/null; then
-            echo "::error::无法连接 ${DEVICE_IP}:22。GitHub Actions 无法代替浏览器 WebSSH 输入；请从局域网内终端在 Stock OS WebSSH 执行 README Option B (2/2)：wget -qO- http://${HOST_IP}:${HTTP_PORT}/u60-install.sh | sh -s -- --base-url http://${HOST_IP}:${HTTP_PORT}"
-            exit 1
-          fi
-          SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
-          echo "==> README Step 2 Option B (2/2): wget -qO- http://${HOST_IP}:${HTTP_PORT}/u60-install.sh | sh -s -- --base-url http://${HOST_IP}:${HTTP_PORT}"
-          LOG="$RUNNER_TEMP/u60-flash-http.log"
-          set +e
-          ssh "${SSH_OPTS[@]}" "root@${DEVICE_IP}" "wget -qO- http://${HOST_IP}:${HTTP_PORT}/u60-install.sh | sh -s -- --base-url http://${HOST_IP}:${HTTP_PORT}" 2>&1 | tee "$LOG"
-          rc=${PIPESTATUS[0]}
-          set -e
-          kill "$SERVER_PID" 2>/dev/null || true
-          wait "$SERVER_PID" 2>/dev/null || true
-          trap - EXIT
-          if grep -q "双槽刷入完成" "$LOG"; then
-            echo "[ OK ] 安装器已输出“双槽刷入完成”标志；ssh 返回码 ${rc}（设备自动重启导致 SSH 断开属 README 预期行为）。"
-            echo "[INFO] 请按 README 完成标准验证重启后的 WebUI/SSH/槽位状态（见 Job Summary）。"
-          else
-            echo "::error::安装器未输出“双槽刷入完成”标志（ssh 返回码 ${rc}）；未确认成功前请勿断电，检查上方设备日志。"
-            exit 1
-          fi
-
-      - name: "3. 结果汇总、刷入后验证指引与完成标准"
-        if: ${{ always() }}
-        env:
-          IN_STAGE: ${{ inputs.stage }}
-          IN_FLASH_MODE: ${{ inputs.flash_mode }}
-          IN_DEVICE_IP: ${{ inputs.device_ip }}
-          JOB_STATUS: ${{ job.status }}
-        run: |
-          set -euo pipefail
-          {
-            echo ""
-            echo "## 运行结果"
-            echo "- stage: \`${IN_STAGE}\`"
-            echo "- flash_mode: \`${IN_FLASH_MODE}\`"
-            echo "- device_ip: \`${IN_DEVICE_IP}\`"
-            echo "- 作业状态: \`${JOB_STATUS}\`"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ -s release/mwrt-u60pro-7.3.9-installer.tar.gz ]; then
-            {
-              echo "### 本地自编译产物（release/）"
-              echo '```'
-              ls -lh release/u60-install.sh release/mwrt-u60pro-7.3.9-installer.tar.gz release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256 kernel-7.3.9/mwrt-7.3.9-boot.img 2>&1 || true
-              cat release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256 2>/dev/null || true
-              echo '```'
-              echo ""
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-          cat >> "$GITHUB_STEP_SUMMARY" <<'POST_EOF'
-          ### 刷入后验证（README「Access, Dual-OS Switching & Anti-Brick Recovery」）
-          - 等待安装器完成并自动重启进入 Mwrt Linux 7.3.9（Slot B）。
-          - 桌面后台：`http://mwrt.me` 或 `http://<设备LAN IP>`（默认 `http://192.168.0.1`），用户 `root`，密码为刷机时设置（默认 `admin`）。
-          - 移动后台：`http://mwrt.me/u60/`；SSH：`ssh root@mwrt.me`（端口 22，共用密码）。
-          - 槽位状态：`/data/openwrt-custom/bin/u60-bootctl status`
-          - 机内自动备份：`/data/openwrt-custom/state/stock-boot-a-orig.img.gz`、`/data/openwrt-custom/state/stock-boot-b-orig.img.gz`
-          - 若原厂系统使用非默认 LAN 网段，README 说明安装器会迁移网段设置；请用原厂实际 LAN IP 或刷新客户端 DHCP/DNS 后访问 `mwrt.me`。
-          - 若安装器因非 B31 底包在非交互环境失败，请按 README 要求在设备 Stock OS SSH/WebSSH 终端人工确认风险后重新执行 `sh /tmp/u60-install.sh --file /tmp/mwrt-u60pro-7.3.9-installer.tar.gz`。
-          POST_EOF
-          echo "[INFO] 结果与刷入后验证说明已写入 Job Summary。"
