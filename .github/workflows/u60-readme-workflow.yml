@@ -37,6 +37,8 @@
 #   - README WebSSH 打包命令在 /proc/1/root 命名空间等设备上存在路径差异且
 #     regulatory.db 可能不存在；本仓库的 u60-fw.tar.gz 仅包含脚本必选的 4 个文件。
 #   - README Step 1.1 的 ≥60GB 磁盘要求不在工作流中检查（按用户要求移除该检查）。
+#   - README Step 1.1 的 apt 包 golang-go 在 Ubuntu 24.04 为 Go 1.22，无法编译要求
+#     Go >= 1.24 的 better-speedtest；工作流改用 actions/setup-go 安装 Go 1.24.x。
 #   - README Step 2 刷入（Option A 离线 scp / Option B HTTP 直传）不在 Actions 中执行，
 #     需下载 Artifact 后在设备 Stock OS 中按 README 手动执行。
 # ==============================================================================
@@ -58,7 +60,13 @@ jobs:
       - name: "Step 1.1a 检出仓库（含 u60-fw.tar.gz）"
         uses: actions/checkout@v4
 
-      - name: "Step 1.1b 安装 README Step 1.1 apt 依赖"
+      - name: "Step 1.1b 安装 Go 1.24 工具链（better-speedtest 要求 Go >= 1.24）"
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache: false
+
+      - name: "Step 1.1c 安装 README Step 1.1 apt 依赖"
         run: |
           set -euo pipefail
           sudo apt update

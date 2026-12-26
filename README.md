@@ -82,6 +82,8 @@ sudo apt install -y build-essential clang lld llvm flex bison gawk gettext \
   bc cpio dwarves libelf-dev
 ```
 
+> **Note**: Ubuntu 22.04/24.04's `golang-go` package is Go 1.22, while `better-speedtest` requires Go ≥ 1.24. If the build fails with `go: download go1.24 ... toolchain not available`, install Go 1.24+ from <https://go.dev/dl/> first (CI uses `actions/setup-go`).
+
 Clone the repository:
 
 ```bash

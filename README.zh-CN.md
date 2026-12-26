@@ -82,6 +82,8 @@ sudo apt install -y build-essential clang lld llvm flex bison gawk gettext \
   bc cpio dwarves libelf-dev
 ```
 
+> **注意**：Ubuntu 22.04/24.04 的 `golang-go` 软件包为 Go 1.22，而 `better-speedtest` 要求 Go ≥ 1.24。若编译报 `go: download go1.24 ... toolchain not available`，请先从 <https://go.dev/dl/> 安装 Go 1.24+（CI 使用 `actions/setup-go`）。
+
 克隆本源码仓库：
 
 ```bash
