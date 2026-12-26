@@ -78,7 +78,8 @@
 sudo apt update
 sudo apt install -y build-essential clang lld llvm flex bison gawk gettext \
   git curl wget rsync unzip xz-utils file python3 python3-distutils-extra \
-  python3-setuptools libncurses-dev libssl-dev zlib1g-dev swig golang-go
+  python3-setuptools libncurses-dev libssl-dev zlib1g-dev swig golang-go \
+  bc cpio dwarves libelf-dev
 ```
 
 克隆本源码仓库：
