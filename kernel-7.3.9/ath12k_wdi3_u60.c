@@ -119,10 +119,37 @@ void ath12k_u60_wdi3_reserve_tcl_bank(struct ath12k_base *ab)
 {
 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
 	u32 bank_config = 0;
+	u32 ctrl_reg_val, addr;
 	u8 bank_id;
+	int i;
 
 	if (!ath12k_u60_is_wcn7850_pci(ab) || dp->num_bank_profiles < 2)
 		return;
+
+	/* Program DSCP_TID_MAP table 1 to map all 64 DSCP values to TID 0 (AC_BE).
+	 * WDI3 TCL5 runs with TID_OVERWRITE=0; normalizing carrier downlink DSCP
+	 * markings (e.g. AF21/EF/CS6 on 5G cellular) to TID 0 keeps hardware-offloaded
+	 * flows inside the primary EHT A-MPDU BA window and prevents WCN7850 from
+	 * dropping non-zero TIDs when steering to a non-assoc MLO partner link.
+	 */
+	ctrl_reg_val = ath12k_hif_read32(ab, HAL_SEQ_WCSS_UMAC_TCL_REG +
+					 HAL_TCL1_RING_CMN_CTRL_REG);
+	ctrl_reg_val |= HAL_TCL1_RING_CMN_CTRL_DSCP_TID_MAP_PROG_EN;
+	ath12k_hif_write32(ab, HAL_SEQ_WCSS_UMAC_TCL_REG +
+			   HAL_TCL1_RING_CMN_CTRL_REG, ctrl_reg_val);
+
+	addr = HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL1_RING_DSCP_TID_MAP +
+	       (4 * 1 * (HAL_DSCP_TID_TBL_SIZE / 4));
+	for (i = 0; i < HAL_DSCP_TID_TBL_SIZE; i += 4) {
+		ath12k_hif_write32(ab, addr, 0);
+		addr += 4;
+	}
+
+	ctrl_reg_val = ath12k_hif_read32(ab, HAL_SEQ_WCSS_UMAC_TCL_REG +
+					 HAL_TCL1_RING_CMN_CTRL_REG);
+	ctrl_reg_val &= ~HAL_TCL1_RING_CMN_CTRL_DSCP_TID_MAP_PROG_EN;
+	ath12k_hif_write32(ab, HAL_SEQ_WCSS_UMAC_TCL_REG +
+			   HAL_TCL1_RING_CMN_CTRL_REG, ctrl_reg_val);
 
 	bank_id = dp->num_bank_profiles - 1;
 	dp->bank_profiles[bank_id].is_configured = true;
@@ -131,7 +158,8 @@ void ath12k_u60_wdi3_reserve_tcl_bank(struct ath12k_base *ab)
 	bank_config = u32_encode_bits(HAL_TCL_ENCAP_TYPE_ETHERNET,
 				      HAL_TX_BANK_CONFIG_ENCAP_TYPE) |
 		      u32_encode_bits(1, HAL_TX_BANK_CONFIG_ADDRX_EN) |
-		      u32_encode_bits(1, HAL_TX_BANK_CONFIG_ADDRY_EN);
+		      u32_encode_bits(1, HAL_TX_BANK_CONFIG_ADDRY_EN) |
+		      u32_encode_bits(1, HAL_TX_BANK_CONFIG_DSCP_TIP_MAP_ID);
 	dp->bank_profiles[bank_id].bank_config = bank_config;
 
 	ath12k_hal_tx_configure_bank_register(ab, bank_config, bank_id);
@@ -501,10 +529,10 @@ static int ath12k_u60_wdi3_on_pipes_activated(void *priv,
 	iowrite32(wbm_srng->u.dst_ring.cached_hp, tx_gsi_db_iomem);
 
 	/* 2. Refresh dedicated Ethernet TCL bank & remap REO IX0/IX2/IX3 to REO2SW4 (SW4) */
-	wdi3->hif_suspended = false;
+	WRITE_ONCE(wdi3->hif_suspended, false);
 	ath12k_u60_wdi3_reserve_tcl_bank(ab);
 	ath12k_u60_wdi3_set_reo_remap(ab, true);
-	wdi3->pipes_activated = true;
+	WRITE_ONCE(wdi3->pipes_activated, true);
 
 	/* 3. Notify FW for any AP vdevs that started before IPA became ready */
 	for (vid = 0; vid < 16; vid++) {
@@ -552,7 +580,7 @@ static void ath12k_u60_wdi3_on_pipes_resumed(void *priv)
 	if (!wdi3)
 		return;
 
-	wdi3->hif_suspended = false;
+	WRITE_ONCE(wdi3->hif_suspended, false);
 	if (!wdi3->pipes_activated)
 		return;
 
@@ -578,13 +606,13 @@ static void ath12k_u60_wdi3_on_pipes_deactivated(void *priv)
 	if (!wdi3 || !wdi3->pipes_activated)
 		return;
 
-	wdi3->pipes_activated = false;
+	WRITE_ONCE(wdi3->pipes_activated, false);
 	if (!test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
 	    !wdi3->hif_suspended && wdi3->active_ap_vdev_mask != 0)
 		ath12k_u60_wdi3_set_reo_remap(ab, false);
 }
 
-static u32 ath12k_u60_srng_src_queued(struct hal_srng *srng)
+static u32 ath12k_u60_srng_src_sample(struct hal_srng *srng, bool *valid)
 {
 	u32 hp, tp, rsz, esz;
 
@@ -602,20 +630,40 @@ static u32 ath12k_u60_srng_src_queued(struct hal_srng *srng)
 	if (unlikely(hp >= rsz || tp >= rsz))
 		return 0;
 
+	if (valid)
+		*valid = !(hp % esz || tp % esz);
 	if (hp >= tp)
 		return (hp - tp) / esz;
 	return (rsz - tp + hp) / esz;
 }
 
-u32 ath12k_u60_wdi3_rx_buf2_queued(struct ath12k_dp *dp)
+static u32 ath12k_u60_srng_src_queued(struct hal_srng *srng)
+{
+	return ath12k_u60_srng_src_sample(srng, NULL);
+}
+
+u32 ath12k_u60_wdi3_rx_buf2_sample(struct ath12k_dp *dp, bool *active_valid)
 {
 	struct ath12k_u60_wdi3 *wdi3 = dp ? dp->u60_wdi3 : NULL;
+	struct hal_srng *srng;
 
+	if (active_valid)
+		*active_valid = false;
 	if (!wdi3 || !wdi3->rx_refill_ring.vaddr_unaligned)
 		return 0;
 
-	return ath12k_u60_srng_src_queued(
-		&wdi3->ab->hal.srng_list[wdi3->rx_refill_ring.ring_id]);
+	srng = &wdi3->ab->hal.srng_list[wdi3->rx_refill_ring.ring_id];
+	/* Activation survives a pause. IPA clears pipes_active on pause. */
+	if (active_valid && (!READ_ONCE(wdi3->pipes_activated) ||
+			     READ_ONCE(wdi3->hif_suspended) ||
+			     !ipa_u60_wdi3_pipes_active()))
+		active_valid = NULL;
+	return ath12k_u60_srng_src_sample(srng, active_valid);
+}
+
+u32 ath12k_u60_wdi3_rx_buf2_queued(struct ath12k_dp *dp)
+{
+	return ath12k_u60_wdi3_rx_buf2_sample(dp, NULL);
 }
 EXPORT_SYMBOL(ath12k_u60_wdi3_rx_buf2_queued);
 
@@ -756,7 +804,7 @@ void ath12k_u60_wdi3_pre_suspend(struct ath12k_base *ab)
 	 * BAR0 were guaranteed awake). Do NOT touch IPA/GSI MMIO here because
 	 * 1e00000.ipa suspends before 0000:01:00.0 in dpm_list.
 	 */
-	wdi3->hif_suspended = true;
+	WRITE_ONCE(wdi3->hif_suspended, true);
 }
 
 int ath12k_u60_wdi3_htt_setup(struct ath12k_base *ab)
@@ -771,7 +819,7 @@ int ath12k_u60_wdi3_htt_setup(struct ath12k_base *ab)
 	if (!wdi3)
 		return 0;
 
-	wdi3->hif_suspended = false;
+	WRITE_ONCE(wdi3->hif_suspended, false);
 	wdi3->offload_sent_vdev_mask = 0;
 	ath12k_u60_wdi3_map_reo3(ab);
 
@@ -1098,15 +1146,14 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 					   link_id == ahsta->assoc_link_id;
 				rank = ath12k_u60_wdi3_arvif_band_rank(hw, vif, arvif,
 								       is_assoc);
-				if (!ether_addr_equal(laddr, sta->addr) &&
-				    rank > mld_best_rank) {
+				if (rank > mld_best_rank) {
 					mld_arvif = arvif;
 					mld_laddr = laddr;
 					mld_plink = plink;
 					mld_best_rank = rank;
 				}
 			}
-			if (mld_arvif && mld_laddr)
+			if (is_mld && mld_arvif && mld_laddr)
 				ath12k_u60_wdi3_lookup_and_sync_peer_addr(
 					mld_arvif, mld_laddr, sta->addr,
 					mld_mac, mld_plink, true, true);
@@ -1140,6 +1187,7 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 		struct ath12k_link_vif *mld_arvif = NULL;
 		const u8 *mld_laddr = NULL;
 		int mld_best_rank = 0;
+		bool mld_is_link_addr = false;
 
 		if (old_state == IEEE80211_STA_AUTHORIZED) {
 			bool any_auth = false;
@@ -1151,7 +1199,8 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 
 				arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
 				arsta = wiphy_dereference(hw->wiphy, ahsta->link[link_id]);
-				if (!arvif || !arvif->ar || !arsta)
+				if (!arvif || !arvif->ar || !arsta ||
+				    arsta->u60_mlo_dormant_fw_skip)
 					continue;
 				dp = ath12k_ab_to_dp(arvif->ar->ab);
 				spin_lock_bh(&dp->dp_lock);
@@ -1174,23 +1223,29 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 
 			arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
 			arsta = wiphy_dereference(hw->wiphy, ahsta->link[link_id]);
-			if (!arvif)
+			if (!arvif || (arsta && arsta->u60_mlo_dormant_fw_skip))
 				continue;
 			laddr = arsta ? arsta->addr : sta->addr;
+			if (arsta && ether_addr_equal(laddr, sta->addr))
+				mld_is_link_addr = true;
 			ath12k_u60_wdi3_lookup_and_sync_peer(arvif, laddr, NULL, -1,
 							     true, false);
 			is_assoc = (arsta && arsta->is_assoc_link) ||
 				   link_id == ahsta->assoc_link_id;
 			rank = ath12k_u60_wdi3_arvif_band_rank(hw, vif, arvif,
 							       is_assoc);
-			if (arsta && !ether_addr_equal(arsta->addr, sta->addr) &&
-			    rank > mld_best_rank) {
+			if (arsta && rank > mld_best_rank) {
 				mld_arvif = arvif;
 				mld_laddr = arsta->addr;
 				mld_best_rank = rank;
 			}
 		}
-		if (mld_arvif && mld_laddr)
+		/* AP peers are keyed by MAC, not (MAC, vdev). If a station
+		 * shares its MLD address with a link, the link sync above
+		 * already owns that key. An alias would move it to a different
+		 * vdev and queue a spurious peer purge on every resync.
+		 */
+		if (sta->mlo && !mld_is_link_addr && mld_arvif && mld_laddr)
 			ath12k_u60_wdi3_lookup_and_sync_peer_addr(
 				mld_arvif, mld_laddr, sta->addr,
 				sta->addr, -1, true, false);
@@ -1206,7 +1261,7 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 				evicted = true;
 				continue;
 			}
-			if (arsta)
+			if (arsta && !arsta->u60_mlo_dormant_fw_skip)
 				ath12k_u60_wdi3_lookup_and_sync_peer(arvif,
 								     arsta->addr,
 								     NULL, -1,
