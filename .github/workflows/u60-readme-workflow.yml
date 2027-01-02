@@ -1,23 +1,45 @@
 # ==============================================================================
-# U60 Pro (MU5250) · README 纯源码编译 GitHub Actions 工作流（简化版）
+# U60 Pro (MU5250) · README 纯源码编译 GitHub Actions 工作流（定时同步版）
 #
 # 目标（Goal）:
-#   严格按 README Step 1.1 → 1.2 → 1.3 从纯源码编译 Mwrt 7.3.9，产出：
+#   定时检查上游 Jack-bin183/Mwrt-Mu5250 是否有更新；有更新则自动合并到本仓库
+#   （fork）并推送，随后严格按 README Step 1.1 → 1.2 → 1.3 从本仓库源码编译
+#   Mwrt 7.3.9，产出：
 #     release/u60-install.sh
 #     release/mwrt-u60pro-7.3.9-installer.tar.gz
 #     release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256
 #     kernel-7.3.9/mwrt-7.3.9-boot.img
 #   并作为 Actions Artifact 上传；Step 2 刷入在设备原厂系统按 README 手动执行。
 #
+# 执行流程（Flow）:
+#   schedule（UTC 18:23 = 北京时间次日 02:23）触发 job 1：
+#     Job 1 sync-upstream（约 1 分钟）:
+#       - 检出本仓库完整历史，fetch 上游 main；
+#       - 上游 HEAD 已包含在本仓库 HEAD 中（git merge-base --is-ancestor）→
+#         无更新，输出 updated=false，结束（Job 2 被跳过，不消耗编译时长）；
+#       - 有更新 → git merge upstream/main 并 push 到本仓库默认分支，
+#         输出 updated=true；
+#     Job 2 build-mwrt-7-3-9（仅 updated=true 或手动 workflow_dispatch 触发）:
+#       - 从本仓库（已含上游最新源码 + u60-fw.tar.gz）按 README 编译并上传 Artifact。
+#   说明: GitHub Actions 的 schedule 只能按 cron 触发，"先检查再决定是否运行"
+#   不可行，因此判断放在 Job 1 内部，无更新时快速退出即等效跳过。
+#
 # 前置条件（Prerequisites）:
 #   - GitHub Actions ubuntu-24.04 运行器；
-#   - 仓库内已提交一机一用的原厂固件归档 ./u60-fw.tar.gz（含 amss20.bin /
-#     phy_ucode20.elf / bdwlan.elf / regdb.bin，regulatory.db 按 README 脚本为可选）；
+#   - 本仓库（fork）默认分支内已提交一机一用的原厂固件归档 ./u60-fw.tar.gz
+#     （含 amss20.bin / phy_ucode20.elf / bdwlan.elf / regdb.bin，regulatory.db
+#     按 README 脚本为可选）；固件归档不在上游仓库分发；
+#   - 工作流需 contents: write 权限以推送合并结果（见 permissions 段）；
+#     若默认分支启用了分支保护，需允许 github-actions[bot] 推送；
 #   - README Step 1.1 的 apt 依赖（工作流内直接安装）。
 #
 # 步骤、输入/输出与检查点:
-#   Step 1.1 检出仓库 + 安装 README apt 依赖
-#     Input : 仓库（含 u60-fw.tar.gz）； Output: 完整工具链与工作区
+#   Job 1 sync-upstream 检查上游更新并合并推送
+#     Input : 本仓库（fork）+ 上游 Jack-bin183/Mwrt-Mu5250 main
+#     Output: updated=true/false；有更新时本仓库默认分支包含上游最新提交
+#     Checkpoint: git merge / git push 退出码 0
+#   Step 1.1 检出本仓库（含 u60-fw.tar.gz）+ 安装 README apt 依赖
+#     Input : 本仓库； Output: 完整工具链与工作区
 #     Checkpoint: apt install 退出码 0
 #   Step 1.2 从仓库内 u60-fw.tar.gz 导入原厂固件（README Step 1.2 归档路径）
 #     Input : ./u60-fw.tar.gz
@@ -30,10 +52,14 @@
 #   Step 1.3b 上传 release 产物为 Actions Artifact（便于下载后按 README Step 2 刷入）
 #
 # 完成标准（Completion Criteria）:
-#   - 工作流成功结束且 Artifact 包含上述 4 个产物；
+#   - 上游无更新时: Job 1 输出 updated=false 且 Job 2 被跳过；
+#   - 有更新/手动触发时: 工作流成功结束且 Artifact 包含上述 4 个产物；
 #   - 安装包 SHA-256 与 release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256 一致。
 #
 # 与 README 的说明/差异（按需求简化）:
+#   - 源码不从 README 的上游地址 git clone 编译，而是自动同步上游到本仓库后
+#     从本仓库编译，保证 u60-fw.tar.gz 等本仓库自有文件始终可用；
+#   - 合并冲突时 Job 1 失败（红色标记提醒），需本地解决冲突后手动重跑；
 #   - README WebSSH 打包命令在 /proc/1/root 命名空间等设备上存在路径差异且
 #     regulatory.db 可能不存在；本仓库的 u60-fw.tar.gz 仅包含脚本必选的 4 个文件。
 #   - README Step 1.1 的 ≥60GB 磁盘要求不在工作流中检查（按用户要求移除该检查）。
@@ -41,23 +67,60 @@
 #     Go >= 1.24 的 better-speedtest；工作流改用 actions/setup-go 安装 Go 1.24.x。
 #   - README Step 2 刷入（Option A 离线 scp / Option B HTTP 直传）不在 Actions 中执行，
 #     需下载 Artifact 后在设备 Stock OS 中按 README 手动执行。
+#   - 定时触发仅对默认分支生效，且仓库 60 天无推送活动时 GitHub 会自动停用定时任务。
 # ==============================================================================
 
 name: "U60 Pro (MU5250) · README 纯源码编译"
 
 on:
   workflow_dispatch:
+  schedule:
+    # UTC 18:23 = 北京时间次日 02:23（半夜触发，早上出包）
+    - cron: '23 18 * * *'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
+  sync-upstream:
+    name: "检查上游更新并同步到本仓库"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      updated: ${{ steps.check.outputs.updated }}
+    steps:
+      - name: "检出本仓库（fork，完整历史）"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: "检查上游是否更新；有更新则合并并推送到本仓库"
+        id: check
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/Jack-bin183/Mwrt-Mu5250.git
+          git fetch upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "上游无新提交，跳过同步与编译"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "检测到上游新提交: $(git log --oneline -5 upstream/main)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git merge --no-edit upstream/main
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+
   build-mwrt-7-3-9:
     name: "README Step 1.1-1.3 编译并打包 release"
+    needs: sync-upstream
+    # 上游有更新才编译；手动 workflow_dispatch 触发时无条件编译
+    if: needs.sync-upstream.outputs.updated == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
-      - name: "Step 1.1a 检出仓库（含 u60-fw.tar.gz）"
+      - name: "Step 1.1a 检出本仓库（已同步上游源码，含 u60-fw.tar.gz）"
         uses: actions/checkout@v4
 
       - name: "Step 1.1b 安装 Go 1.24 工具链（better-speedtest 要求 Go >= 1.24）"
